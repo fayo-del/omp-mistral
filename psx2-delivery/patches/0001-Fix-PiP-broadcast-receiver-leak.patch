@@ -1,0 +1,44 @@
+diff --git a/app/src/main/java/com/izzy2lost/psx2/MainActivity.java b/app/src/main/java/com/izzy2lost/psx2/MainActivity.java
+index 439dd4f..af67425 100644
+--- a/app/src/main/java/com/izzy2lost/psx2/MainActivity.java
++++ b/app/src/main/java/com/izzy2lost/psx2/MainActivity.java
+@@ -82,6 +82,7 @@ public class MainActivity extends AppCompatActivity implements GamesCoverDialogF
+ 
+     private HIDDeviceManager mHIDDeviceManager;
+     private ControllerInputHandler mControllerInputHandler;
++    private android.content.BroadcastReceiver mPipActionReceiver;
+     private final Object mEmulationThreadLock = new Object();
+     private final java.util.concurrent.ExecutorService mEmulationControlExecutor =
+             java.util.concurrent.Executors.newSingleThreadExecutor();
+@@ -1880,6 +1881,13 @@ public class MainActivity extends AppCompatActivity implements GamesCoverDialogF
+ 
+     @Override
+     protected void onDestroy() {
++        if (mPipActionReceiver != null) {
++            try {
++                unregisterReceiver(mPipActionReceiver);
++            } catch (Throwable ignored) {
++            }
++            mPipActionReceiver = null;
++        }
+         try {
+             // Tear the client down, but do not log out: Achievements::Logout() deletes the
+             // stored username and token, so signing in would be required on every launch
+@@ -3053,6 +3061,9 @@ public class MainActivity extends AppCompatActivity implements GamesCoverDialogF
+     private void registerPiPBroadcastReceiver() {
+         // Register receiver for PiP remote actions
+         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
++            if (mPipActionReceiver != null) {
++                return;
++            }
+             android.content.BroadcastReceiver pipReceiver = new android.content.BroadcastReceiver() {
+                 @Override
+                 public void onReceive(android.content.Context context, Intent intent) {
+@@ -3069,6 +3080,7 @@ public class MainActivity extends AppCompatActivity implements GamesCoverDialogF
+             
+             android.content.IntentFilter filter = new android.content.IntentFilter();
+             filter.addAction("TOGGLE_PAUSE");
++            mPipActionReceiver = pipReceiver;
+             registerReceiver(pipReceiver, filter, Context.RECEIVER_NOT_EXPORTED);
+         }
+     }
