@@ -273,6 +273,19 @@ const MODELS = [
 		contextWindow: 131072,
 		maxTokens: 32768,
 	},
+	// Z.ai's GLM 5.3, served through Mistral's own API (owned_by mistralai,
+	// billing_model_name zai-glm-*), so it counts as available from Mistral.
+	// No thinking surface is declared: Mistral exposes no documented
+	// reasoning_effort control for it.
+	{
+		id: "zai-glm-5-3",
+		name: "Z.ai GLM 5.3 via Mistral (subscription)",
+		reasoning: true,
+		input: TEXT_INPUT,
+		cost: { input: 1.4, output: 4.4, cacheRead: 0.14, cacheWrite: 0 },
+		contextWindow: 1048576,
+		maxTokens: 32768,
+	},
 ];
 
 // Cheapest capable model per OMP role, for /mistral-optimise. Roles follow

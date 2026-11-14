@@ -11,7 +11,7 @@ Mistral-native catalog over a standard `MISTRAL_API_KEY`.
 
 [![OMP extension](https://img.shields.io/badge/OMP-extension-8A2BE2)](https://github.com/can1357/oh-my-pi)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
-[![Models: 8](https://img.shields.io/badge/models-8-blue)](#models)
+[![Models: 9](https://img.shields.io/badge/models-9-blue)](#models)
 
 </div>
 
@@ -101,8 +101,9 @@ the cheapest routing with `/mistral-optimise`, and revoke access with
 | `ministral-14b-2512` | Ministral 3 14B | 262k | no | yes | 0.20, 0.20 |
 | `ministral-8b-2512` | Ministral 3 8B | 131k | no | yes | 0.15, 0.15 |
 | `ministral-3b-2512` | Ministral 3 3B | 131k | no | yes | 0.10, 0.10 |
+| `zai-glm-5-3` | Z.ai GLM 5.3 (served by Mistral) | 1M | yes | no | 1.40, 4.40 |
 
-Only Mistral-native models are listed. Model ids and limits were read from the account's own
+Model ids and limits were read from the account's own
 `GET https://api.mistral.ai/v1/models` response and cross-checked against
 Mistral's models overview and pricing pages.
 
@@ -110,8 +111,9 @@ Notes:
 
 - Costs are Mistral's public list prices, reported as a **notional** spend.
   The subscription plan covers these calls, so no invoice matches the figure.
-- Third-party models hosted by Mistral (for example Z.ai GLM) are
-  intentionally excluded: this project exposes only Mistral-native models.
+- `zai-glm-5-3` is Z.ai's model served through Mistral's own API
+  (`owned_by: mistralai`, billed as `zai-glm-*`); no thinking surface is
+  declared for it because Mistral documents no `reasoning_effort` control.
 
 ## Cost optimisation and prompt caching
 
