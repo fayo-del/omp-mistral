@@ -86,7 +86,8 @@ role routing and cost commands apply to either; only the selector prefix
 
 Switch models with `/model`, inspect the provider with
 `/mistral-subscription-status`, see token costs with `/mistral-costs`, get
-the cheapest routing with `/mistral-optimise`, and revoke access with
+the cheapest routing with `/mistral-optimise`, see recorded usage and its
+estimated price with `/mistral-credits`, and revoke access with
 `/logout` in the session plus a key revocation on the Mistral console.
 
 ## Models
@@ -178,6 +179,24 @@ fallbackChains:
 Run `/mistral-costs` for the full per-model cost table, cached-input rates
 included. Since the subscription covers actual spend, these are notional
 figures — but the relative differences are what drive the routing above.
+
+### Usage and estimated price: /mistral-credits
+
+Mistral publishes no public quota or usage endpoint (verified against the
+official `mistralai` SDK), so remaining credits cannot be fetched from the
+API. Instead, the extension records every Mistral response's token usage in a
+local ledger (`~/.omp/agent/mistral-usage.json`) and prices it with the same
+verified rate table:
+
+```text
+/mistral-credits        # per-model tokens (in/out/cached) + estimated price
+/mistral-credits reset  # clear the ledger
+```
+
+For `mistral-api` the estimate approximates your pay-as-you-go spend. For the
+subscription the figure is the notional list-price equivalent of the plan
+quota consumed — the real quota percentage is only visible at
+`console.mistral.ai` under **Code > CLI > View organization usage**.
 
 ## Billing
 

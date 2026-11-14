@@ -20,6 +20,9 @@
 
 import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent";
 import { createHash, randomBytes } from "node:crypto";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { join } from "node:path";
 
 const PROVIDER_ID = "mistral-subscription";
 const API_PROVIDER_ID = "mistral-api";
@@ -404,6 +407,56 @@ async function fetchLiveModels(apiKey: string | undefined): Promise<unknown[]> {
 	return live;
 }
 
+// Local usage ledger: Mistral publishes no public quota endpoint (verified
+// against the official mistralai SDK), so the extension records token usage
+// itself and prices it with the verified rate table. For subscription users
+// the figure is the notional list-price equivalent of the plan quota spent;
+// the real quota percentage is visible at console.mistral.ai under
+// Code > CLI > View organization usage.
+type UsageLedger = Record<string, { input: number; output: number; cacheRead: number; cacheWrite: number }>;
+
+const LEDGER_PATH = join(homedir(), ".omp", "agent", "mistral-usage.json");
+const MISTRAL_PROVIDER_IDS = new Set([PROVIDER_ID, API_PROVIDER_ID]);
+
+function readLedger(): UsageLedger {
+	try {
+		const parsed = JSON.parse(readFileSync(LEDGER_PATH, "utf8")) as unknown;
+		if (typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)) return parsed as UsageLedger;
+	} catch {
+		// Missing or unreadable ledger starts empty.
+	}
+	return {};
+}
+
+function writeLedger(ledger: UsageLedger): void {
+	const dir = join(LEDGER_PATH, "..");
+	if (!existsSync(dir)) mkdirSync(dir, { recursive: true });
+	writeFileSync(LEDGER_PATH, JSON.stringify(ledger, null, "\t"));
+}
+
+function recordUsage(model: string, usage: { input: number; output: number; cacheRead: number; cacheWrite: number }): void {
+	const ledger = readLedger();
+	const entry = ledger[model] ?? { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
+	entry.input += usage.input;
+	entry.output += usage.output;
+	entry.cacheRead += usage.cacheRead;
+	entry.cacheWrite += usage.cacheWrite;
+	ledger[model] = entry;
+	writeLedger(ledger);
+}
+
+function estimatePrice(model: string, usage: { input: number; output: number; cacheRead: number; cacheWrite: number }): number | undefined {
+	const rates = MODELS.find((candidate) => candidate.id === model)?.cost;
+	if (!rates) return undefined;
+	return (
+		(usage.input * rates.input +
+			usage.output * rates.output +
+			usage.cacheRead * rates.cacheRead +
+			usage.cacheWrite * rates.cacheWrite) /
+		1_000_000
+	);
+}
+
 function costTable(): string {
 	const rows = MODELS.map((model) => {
 		const cache = model.cost.cacheRead > 0 ? `$${model.cost.cacheRead}` : "-";
@@ -446,6 +499,59 @@ export default function mistralSubscription(pi: ExtensionAPI) {
 				"info",
 			);
 		},
+	});
+
+	// Track Mistral token usage for /mistral-credits. provider may arrive as
+	// an object with an id or as a plain string; both are handled.
+	pi.on("message_end", (event) => {
+		const provider = event.message.provider as unknown;
+		const providerId = typeof provider === "string" ? provider : ((provider as { id?: string } | null)?.id ?? "");
+		if (!MISTRAL_PROVIDER_IDS.has(providerId)) return;
+		const usage = event.message.usage;
+		if (!usage) return;
+		recordUsage(event.message.model, {
+			input: usage.input ?? 0,
+			output: usage.output ?? 0,
+			cacheRead: usage.cacheRead ?? 0,
+			cacheWrite: usage.cacheWrite ?? 0,
+		});
+	});
+
+	pi.registerCommand("mistral-credits", {
+		description: "Show recorded Mistral token usage and its estimated price (run with 'reset' to clear)",
+		handler: async (args, ctx) => {
+			if (args.trim() === "reset") {
+				writeLedger({});
+				ctx.ui.notify("Mistral usage ledger cleared.", "info");
+				return;
+			}
+			const ledger = readLedger();
+			const entries = Object.entries(ledger).filter(([, usage]) => usage.input + usage.output + usage.cacheRead + usage.cacheWrite > 0);
+			if (entries.length === 0) {
+					ctx.ui.notify("No Mistral usage recorded yet. Use a mistral-subscription/ or mistral-api/ model, then run /mistral-credits again.", "info");
+					return;
+			}
+			let total = 0;
+			const rows = entries.map(([model, usage]) => {
+				const price = estimatePrice(model, usage);
+			if (price !== undefined) total += price;
+			const priceText = price === undefined ? "unpriced" : `$${price.toFixed(4)}`;
+			return `${model.padEnd(26)} in ${usage.input.toLocaleString()}  out ${usage.output.toLocaleString()}  cached ${usage.cacheRead.toLocaleString()}  est ${priceText}`;
+			});
+			ctx.ui.notify(
+				[
+					"Mistral usage recorded by this OMP install (ledger: ~/.omp/agent/mistral-usage.json):",
+					...rows.map((row) => `  ${row}`),
+					`Estimated price at list rates: $${total.toFixed(4)}`,
+					"",
+					"Mistral publishes no public quota endpoint, so remaining credits cannot be fetched.",
+					"Subscription: this estimate is the notional list-price equivalent of plan quota spent; see the real quota at console.mistral.ai > Code > CLI > View organization usage.",
+					"mistral-api: this estimate approximates your pay-as-you-go spend.",
+					"Run /mistral-credits reset to clear the ledger.",
+				].join("\n"),
+				"info",
+			);
+			},
 	});
 
 	pi.registerCommand("mistral-costs", {
