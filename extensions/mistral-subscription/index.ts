@@ -22,6 +22,7 @@ import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent";
 import { createHash, randomBytes } from "node:crypto";
 
 const PROVIDER_ID = "mistral-subscription";
+const API_PROVIDER_ID = "mistral-api";
 const BASE_URL = "https://api.mistral.ai/v1";
 
 const BROWSER_AUTH_BASE_URL = "https://console.mistral.ai";
@@ -184,12 +185,136 @@ const mistralOAuth = {
 
 const TEXT_AND_IMAGE_INPUT = ["text", "image"];
 const TEXT_INPUT = ["text"];
-// Mistral accepts reasoning_effort values "none" and "high" only.
+// Mistral accepts reasoning_effort values "none" and "high" only. The default
+// is "low" because it maps to "none": cheapest option until a task needs it.
 const MISTRAL_THINKING = {
 	mode: "effort",
 	efforts: ["low", "medium", "high", "xhigh"],
+	defaultLevel: "low",
 	effortMap: { low: "none", medium: "high", high: "high", xhigh: "high" },
 };
+
+// Mistral's public list prices, USD per million tokens (docs.mistral.ai
+// "API pricing"). Cached input bills at 10% of the input price; cache writes
+// are free. The subscription covers actual spend, so OMP reports a notional
+// figure, but relative differences between models still guide routing.
+const MODELS = [
+	{
+		id: "mistral-medium-2604",
+		name: "Mistral Medium 3.5 (subscription)",
+		reasoning: true,
+		thinking: MISTRAL_THINKING,
+		input: TEXT_AND_IMAGE_INPUT,
+		cost: { input: 1.5, output: 7.5, cacheRead: 0.15, cacheWrite: 0 },
+		contextWindow: 262144,
+		maxTokens: 32768,
+	},
+	{
+		id: "mistral-small-latest",
+		name: "Mistral Small 4 (subscription)",
+		reasoning: true,
+		thinking: MISTRAL_THINKING,
+		input: TEXT_AND_IMAGE_INPUT,
+		cost: { input: 0.15, output: 0.6, cacheRead: 0.015, cacheWrite: 0 },
+		contextWindow: 256000,
+		maxTokens: 32768,
+	},
+	{
+		id: "mistral-large-latest",
+		name: "Mistral Large 3 (subscription)",
+		reasoning: false,
+		input: TEXT_AND_IMAGE_INPUT,
+		cost: { input: 0.5, output: 1.5, cacheRead: 0.05, cacheWrite: 0 },
+		contextWindow: 262144,
+		maxTokens: 32768,
+	},
+	{
+		id: "devstral-medium-latest",
+		name: "Devstral 2 (subscription)",
+		reasoning: false,
+		input: TEXT_INPUT,
+		cost: { input: 0.4, output: 2, cacheRead: 0, cacheWrite: 0 },
+		contextWindow: 262144,
+		maxTokens: 32768,
+	},
+	{
+		id: "codestral-latest",
+		name: "Codestral (subscription)",
+		reasoning: false,
+		input: TEXT_INPUT,
+		cost: { input: 0.3, output: 0.9, cacheRead: 0.03, cacheWrite: 0 },
+		contextWindow: 256000,
+		maxTokens: 32768,
+	},
+	{
+		id: "ministral-14b-2512",
+		name: "Ministral 3 14B (subscription)",
+		reasoning: false,
+		input: TEXT_AND_IMAGE_INPUT,
+		cost: { input: 0.2, output: 0.2, cacheRead: 0.02, cacheWrite: 0 },
+		contextWindow: 262144,
+		maxTokens: 32768,
+	},
+	{
+		id: "ministral-8b-2512",
+		name: "Ministral 3 8B (subscription)",
+		reasoning: false,
+		input: TEXT_AND_IMAGE_INPUT,
+		cost: { input: 0.15, output: 0.15, cacheRead: 0.015, cacheWrite: 0 },
+		contextWindow: 131072,
+		maxTokens: 32768,
+	},
+	{
+		id: "ministral-3b-2512",
+		name: "Ministral 3 3B (subscription)",
+		reasoning: false,
+		input: TEXT_AND_IMAGE_INPUT,
+		cost: { input: 0.1, output: 0.1, cacheRead: 0.01, cacheWrite: 0 },
+		contextWindow: 131072,
+		maxTokens: 32768,
+	},
+	// Z.ai's GLM 5.3, served through Mistral's own API (owned_by mistralai,
+	// billing_model_name zai-glm-*), so it counts as available from Mistral.
+	// No thinking surface is declared: Mistral exposes no documented
+	// reasoning_effort control for it.
+	{
+		id: "zai-glm-5-3",
+		name: "Z.ai GLM 5.3 via Mistral (subscription)",
+		reasoning: true,
+		input: TEXT_INPUT,
+		cost: { input: 1.4, output: 4.4, cacheRead: 0.14, cacheWrite: 0 },
+		contextWindow: 1048576,
+		maxTokens: 32768,
+	},
+];
+
+// Cheapest capable model per OMP role, for /mistral-optimise. Roles follow
+// OMP's modelRoles names; every pick is the least expensive model that still
+// handles the role's workload.
+const RECOMMENDED_ROLES = [
+	["default", "mistral-subscription/mistral-medium-2604", "flagship coding; raise thinking effort only for hard tasks"],
+	["plan", "mistral-subscription/mistral-medium-2604", "planning benefits from reasoning; keep effort low while drafting"],
+	["task", "mistral-subscription/codestral-latest", "subagents and background code work; 5x cheaper in, 8x cheaper out than Medium"],
+	["smol", "mistral-subscription/ministral-3b-2512", "titles, labels, trivial calls; cheapest model in the catalog"],
+	["commit", "mistral-subscription/ministral-3b-2512", "commit messages are short and formulaic"],
+	["title", "mistral-subscription/ministral-3b-2512", "session titles need a few cheap tokens"],
+];
+
+const CACHE_TIPS = [
+	"Prompt caching is automatic on Mistral for long stable prefixes; cached input bills at 10% of the input rate.",
+	"Keep the system prompt and tool list identical across requests in a session so the prefix stays cacheable.",
+	"Thinking defaults to low (maps to reasoning_effort none); switch with /model or :high only when needed.",
+	"Route background work to task/smol roles instead of the default model; see /mistral-optimise.",
+	"No subscription? Set MISTRAL_API_KEY and use mistral-api/ selectors instead; the catalog and prices are identical.",
+];
+
+function costTable(): string {
+	const rows = MODELS.map((model) => {
+		const cache = model.cost.cacheRead > 0 ? `$${model.cost.cacheRead}` : "-";
+		return `${model.id.padEnd(26)} $${String(model.cost.input).padEnd(6)} $${String(model.cost.output).padEnd(6)} ${cache}`;
+	});
+	return ["id                         in/M   out/M  cache/M", ...rows].join("\n");
+}
 
 export default function mistralSubscription(pi: ExtensionAPI) {
 	pi.registerProvider(PROVIDER_ID, {
@@ -197,87 +322,22 @@ export default function mistralSubscription(pi: ExtensionAPI) {
 		api: "openai-completions",
 		authHeader: true,
 		oauth: mistralOAuth,
-		models: [
-			{
-				id: "mistral-medium-2604",
-				name: "Mistral Medium 3.5 (subscription)",
-				reasoning: true,
-				thinking: MISTRAL_THINKING,
-				input: TEXT_AND_IMAGE_INPUT,
-				cost: { input: 1.5, output: 7.5, cacheRead: 0.15, cacheWrite: 0 },
-				contextWindow: 262144,
-				maxTokens: 32768,
-			},
-			{
-				id: "mistral-small-latest",
-				name: "Mistral Small 4 (subscription)",
-				reasoning: true,
-				thinking: MISTRAL_THINKING,
-				input: TEXT_AND_IMAGE_INPUT,
-				cost: { input: 0.15, output: 0.6, cacheRead: 0.015, cacheWrite: 0 },
-				contextWindow: 256000,
-				maxTokens: 32768,
-			},
-			{
-				id: "mistral-large-latest",
-				name: "Mistral Large 3 (subscription)",
-				reasoning: false,
-				input: TEXT_AND_IMAGE_INPUT,
-				cost: { input: 0.5, output: 1.5, cacheRead: 0.05, cacheWrite: 0 },
-				contextWindow: 262144,
-				maxTokens: 32768,
-			},
-			{
-				id: "devstral-medium-latest",
-				name: "Devstral 2 (subscription)",
-				reasoning: false,
-				input: TEXT_INPUT,
-				cost: { input: 0.4, output: 2, cacheRead: 0, cacheWrite: 0 },
-				contextWindow: 262144,
-				maxTokens: 32768,
-			},
-			{
-				id: "ministral-14b-2512",
-				name: "Ministral 3 14B (subscription)",
-				reasoning: false,
-				input: TEXT_AND_IMAGE_INPUT,
-				cost: { input: 0.2, output: 0.2, cacheRead: 0.02, cacheWrite: 0 },
-				contextWindow: 262144,
-				maxTokens: 32768,
-			},
-			{
-				id: "ministral-8b-2512",
-				name: "Ministral 3 8B (subscription)",
-				reasoning: false,
-				input: TEXT_AND_IMAGE_INPUT,
-				cost: { input: 0.15, output: 0.15, cacheRead: 0.015, cacheWrite: 0 },
-				contextWindow: 131072,
-				maxTokens: 32768,
-			},
-			{
-				id: "ministral-3b-2512",
-				name: "Ministral 3 3B (subscription)",
-				reasoning: false,
-				input: TEXT_AND_IMAGE_INPUT,
-				cost: { input: 0.1, output: 0.1, cacheRead: 0.01, cacheWrite: 0 },
-				contextWindow: 131072,
-				maxTokens: 32768,
-			},
-			// Z.ai models hosted by Mistral (owned_by mistralai, billing_model_name
-			// zai-glm-*). No thinking surface is declared: Mistral exposes no
-			// documented reasoning_effort control for them. zai-glm-5-2 is not
-			// listed: deprecated since 2026-09-29, removed 2026-10-31, superseded
-			// by GLM 5.3.
-			{
-				id: "zai-glm-5-3",
-				name: "Z.ai GLM 5.3 via Mistral (subscription)",
-				reasoning: true,
-				input: TEXT_INPUT,
-				cost: { input: 1.4, output: 4.4, cacheRead: 0.14, cacheWrite: 0 },
-				contextWindow: 1048576,
-				maxTokens: 32768,
-			},
-		],
+		models: MODELS,
+	});
+
+	// The same Mistral-native catalog over the normal API-key route for users
+	// without a subscription, or who prefer pay-as-you-go billing. The key is
+	// resolved from the MISTRAL_API_KEY environment variable; without it the
+	// provider simply shows up as not configured.
+	pi.registerProvider(API_PROVIDER_ID, {
+		baseUrl: BASE_URL,
+		api: "openai-completions",
+		authHeader: true,
+		apiKey: "MISTRAL_API_KEY",
+		models: MODELS.map((model) => ({
+			...model,
+			name: model.name.replace(" (subscription)", " (API)"),
+		})),
 	});
 
 	pi.registerCommand("mistral-subscription-status", {
@@ -287,6 +347,40 @@ export default function mistralSubscription(pi: ExtensionAPI) {
 				`${PROVIDER_ID}: browser sign-in on console.mistral.ai, models served from ${BASE_URL} over openai-completions.`,
 				"info",
 			);
+		},
+	});
+
+	pi.registerCommand("mistral-costs", {
+		description: "Show per-model token costs, including cached-input rates",
+		handler: async (_args, ctx) => {
+			ctx.ui.notify(
+				`${PROVIDER_ID} notional costs (USD per million tokens, list prices):\n${costTable()}\nCached input bills at 10% of the input rate; cache writes are free. The Mistral plan covers actual spend.`,
+				"info",
+			);
+		},
+	});
+
+	pi.registerCommand("mistral-optimise", {
+		description: "Print the cheapest model-role routing and caching tips for this provider",
+		handler: async (_args, ctx) => {
+			const roles = RECOMMENDED_ROLES.map(([role, selector, why]) => `  ${role}: ${selector}  # ${why}`).join("\n");
+			const snippet = [
+				"Add to ~/.omp/agent/config.yml:",
+				"",
+				"modelRoles:",
+				roles,
+				"fallbackChains:",
+				"  default:",
+				"    - mistral-subscription/mistral-medium-2604",
+				"    - mistral-subscription/mistral-small-latest",
+				"  task:",
+				"    - mistral-subscription/codestral-latest",
+				"    - mistral-subscription/ministral-8b-2512",
+				"",
+				"Then reload with /model or restart omp.",
+			].join("\n");
+			ctx.ui.notify(snippet, "info");
+			ctx.ui.notify(`Caching and cost tips:\n${CACHE_TIPS.map((tip) => `- ${tip}`).join("\n")}`, "info");
 		},
 	});
 }

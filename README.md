@@ -2,15 +2,16 @@
 
 # omp-mistral-subscription
 
-**Use your Mistral Vibe subscription in [OMP](https://github.com/can1357/oh-my-pi).**
+**Use Mistral's own models in [OMP](https://github.com/can1357/oh-my-pi).**
 
 Browser sign-in on `console.mistral.ai`, then code with Mistral Medium 3.5,
-Devstral 2, or Z.ai GLM 5.3, billed on your plan's monthly quota, not on
-pay-as-you-go API credits.
+Devstral 2, or Codestral, billed on your plan's monthly quota, not on
+pay-as-you-go API credits. A second provider, `mistral-api`, offers the same
+Mistral-native catalog over a standard `MISTRAL_API_KEY`.
 
 [![OMP extension](https://img.shields.io/badge/OMP-extension-8A2BE2)](https://github.com/can1357/oh-my-pi)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
-[![Models: 8](https://img.shields.io/badge/models-8-blue)](#models)
+[![Models: 9](https://img.shields.io/badge/models-9-blue)](#models)
 
 </div>
 
@@ -71,9 +72,22 @@ Then select a model:
 /model mistral-subscription/mistral-medium-2604
 ```
 
+**Without a subscription**, export a standard API key instead and use the
+`mistral-api` provider; usage then bills as normal pay-as-you-go API credit:
+
+```sh
+export MISTRAL_API_KEY=...
+omp --model mistral-api/mistral-medium-2604 "Reply OK"
+```
+
+Both providers expose the identical Mistral-native catalog and prices, so
+role routing and cost commands apply to either; only the selector prefix
+(`mistral-subscription/` or `mistral-api/`) and the billing route differ.
+
 Switch models with `/model`, inspect the provider with
-`/mistral-subscription-status`, and revoke access with `/logout` in the
-session plus a key revocation on the Mistral console.
+`/mistral-subscription-status`, see token costs with `/mistral-costs`, get
+the cheapest routing with `/mistral-optimise`, and revoke access with
+`/logout` in the session plus a key revocation on the Mistral console.
 
 ## Models
 
@@ -83,10 +97,11 @@ session plus a key revocation on the Mistral console.
 | `mistral-small-latest` | Mistral Small 4 | 256k | yes | yes | 0.15, 0.60 |
 | `mistral-large-latest` | Mistral Large 3 | 262k | no | yes | 0.50, 1.50 |
 | `devstral-medium-latest` | Devstral 2 | 262k | no | no | 0.40, 2.00 |
+| `codestral-latest` | Codestral | 256k | no | no | 0.30, 0.90 |
 | `ministral-14b-2512` | Ministral 3 14B | 262k | no | yes | 0.20, 0.20 |
 | `ministral-8b-2512` | Ministral 3 8B | 131k | no | yes | 0.15, 0.15 |
 | `ministral-3b-2512` | Ministral 3 3B | 131k | no | yes | 0.10, 0.10 |
-| `zai-glm-5-3` | Z.ai GLM 5.3 (hosted by Mistral) | 1M | yes | no | 1.40, 4.40 |
+| `zai-glm-5-3` | Z.ai GLM 5.3 (served by Mistral) | 1M | yes | no | 1.40, 4.40 |
 
 Model ids and limits were read from the account's own
 `GET https://api.mistral.ai/v1/models` response and cross-checked against
@@ -96,11 +111,50 @@ Notes:
 
 - Costs are Mistral's public list prices, reported as a **notional** spend.
   The subscription plan covers these calls, so no invoice matches the figure.
-- `zai-glm-5-2` is intentionally absent: Mistral deprecated it on 2026-09-29
-  and removes it on 2026-10-31, replaced by GLM 5.3.
-- No thinking surface is declared for `zai-glm-5-3`: Mistral documents no
-  `reasoning_effort` control for it. The parameter is accepted by the API
-  but its effect is unverified.
+- `zai-glm-5-3` is Z.ai's model served through Mistral's own API
+  (`owned_by: mistralai`, billed as `zai-glm-*`); no thinking surface is
+  declared for it because Mistral documents no `reasoning_effort` control.
+
+## Cost optimisation and prompt caching
+
+Mistral bills cached input at **10% of the input rate** and cache writes are
+free. Prompt caching is **automatic** on the API: any stable, long prompt
+prefix (system prompt, tool definitions, early conversation turns) is reused
+across requests without configuration. The extension declares each model's
+`cacheRead` rate so OMP accounts cached tokens at the discounted price.
+
+To maximise cache hits:
+
+- keep the system prompt and tool list identical across requests in a
+  session;
+- avoid reordering or editing early conversation turns;
+- thinking defaults to `low` (mapped to `reasoning_effort: none`), the
+  cheapest setting — raise it per task only when needed.
+
+Run `/mistral-optimise` in a session to print a ready-to-paste
+`~/.omp/agent/config.yml` snippet that routes OMP roles to the cheapest
+capable model:
+
+```yaml
+modelRoles:
+  default: mistral-subscription/mistral-medium-2604
+  plan: mistral-subscription/mistral-medium-2604
+  task: mistral-subscription/codestral-latest      # 5x cheaper in, 8x cheaper out
+  smol: mistral-subscription/ministral-3b-2512     # cheapest model in the catalog
+  commit: mistral-subscription/ministral-3b-2512
+  title: mistral-subscription/ministral-3b-2512
+fallbackChains:
+  default:
+    - mistral-subscription/mistral-medium-2604
+    - mistral-subscription/mistral-small-latest
+  task:
+    - mistral-subscription/codestral-latest
+    - mistral-subscription/ministral-8b-2512
+```
+
+Run `/mistral-costs` for the full per-model cost table, cached-input rates
+included. Since the subscription covers actual spend, these are notional
+figures — but the relative differences are what drive the routing above.
 
 ## Billing
 
