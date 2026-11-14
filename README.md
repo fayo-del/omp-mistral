@@ -11,7 +11,7 @@ Mistral-native catalog over a standard `MISTRAL_API_KEY`.
 
 [![OMP extension](https://img.shields.io/badge/OMP-extension-8A2BE2)](https://github.com/can1357/oh-my-pi)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
-[![Models: 9](https://img.shields.io/badge/models-9-blue)](#models)
+[![Models: 10](https://img.shields.io/badge/models-10-blue)](#models)
 
 </div>
 
@@ -95,13 +95,14 @@ the cheapest routing with `/mistral-optimise`, and revoke access with
 | --- | --- | --- | --- | --- | --- |
 | `mistral-medium-2604` | Mistral Medium 3.5 | 262k | yes | yes | 1.50, 7.50 |
 | `mistral-small-latest` | Mistral Small 4 | 256k | yes | yes | 0.15, 0.60 |
-| `mistral-large-latest` | Mistral Large 3 | 262k | no | yes | 0.50, 1.50 |
+| `mistral-large-latest` | Mistral Large 4 | 262k | no | yes | 0.70, 2.10 |
 | `devstral-medium-latest` | Devstral 2 | 262k | no | no | 0.40, 2.00 |
 | `codestral-latest` | Codestral | 256k | no | no | 0.30, 0.90 |
 | `ministral-14b-2512` | Ministral 3 14B | 262k | no | yes | 0.20, 0.20 |
 | `ministral-8b-2512` | Ministral 3 8B | 131k | no | yes | 0.15, 0.15 |
 | `ministral-3b-2512` | Ministral 3 3B | 131k | no | yes | 0.10, 0.10 |
 | `zai-glm-5-3` | Z.ai GLM 5.3 (served by Mistral) | 1M | yes | no | 1.40, 4.40 |
+| `zai-glm-5-3-flash` | Z.ai GLM 5.3 Flash (served by Mistral) | 1M | yes | yes | 0.15, 0.50 |
 
 Model ids and limits were read from the account's own
 `GET https://api.mistral.ai/v1/models` response and cross-checked against
@@ -111,9 +112,31 @@ Notes:
 
 - Costs are Mistral's public list prices, reported as a **notional** spend.
   The subscription plan covers these calls, so no invoice matches the figure.
-- `zai-glm-5-3` is Z.ai's model served through Mistral's own API
-  (`owned_by: mistralai`, billed as `zai-glm-*`); no thinking surface is
-  declared for it because Mistral documents no `reasoning_effort` control.
+- `zai-glm-5-3` and `zai-glm-5-3-flash` are Z.ai's models served through
+  Mistral's own API (`owned_by: mistralai`, billed as `zai-glm-*`); no
+  thinking surface is declared for them because Mistral documents no
+  `reasoning_effort` control.
+- `mistral-large-latest` now resolves to Mistral Large 4
+  ($0.70/$2.10 per Mistral's pricing page); Large 3 is deprecated
+  (2026-10-31) and retires 2027-04-30.
+
+### Automatic model detection
+
+Both providers fetch Mistral's live catalog (`GET /v1/models`, cached 24 h by
+OMP) and merge it with the curated entries:
+
+- curated ids keep their verified prices, limits, and capabilities;
+- new or versioned ids get prices from prefix rules (for example
+  `mistral-large-26xx` gets Large 4 pricing, `deepseek-v*` gets DeepSeek
+  V4.1 Flash pricing — $0.30/$1.20, cached $0.007, 1M context);
+- genuinely unknown ids appear with conservative defaults and a zero cost
+  until curated;
+- non-chat models (OCR, Voxtral, embeddings, moderation, time series) are
+  filtered out automatically.
+
+So when Mistral ships a new model, it shows up in `/model` on its own — run
+`omp models refresh mistral-subscription` (or `mistral-api`) after Mistral
+announces something new.
 
 ## Cost optimisation and prompt caching
 

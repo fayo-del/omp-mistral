@@ -221,10 +221,10 @@ const MODELS = [
 	},
 	{
 		id: "mistral-large-latest",
-		name: "Mistral Large 3 (subscription)",
+		name: "Mistral Large 4 (subscription)",
 		reasoning: false,
 		input: TEXT_AND_IMAGE_INPUT,
-		cost: { input: 0.5, output: 1.5, cacheRead: 0.05, cacheWrite: 0 },
+		cost: { input: 0.7, output: 2.1, cacheRead: 0.07, cacheWrite: 0 },
 		contextWindow: 262144,
 		maxTokens: 32768,
 	},
@@ -286,7 +286,49 @@ const MODELS = [
 		contextWindow: 1048576,
 		maxTokens: 32768,
 	},
+	// Multimodal Flash variant of GLM 5.3, same hosting and billing route.
+	{
+		id: "zai-glm-5-3-flash",
+		name: "Z.ai GLM 5.3 Flash via Mistral (subscription)",
+		reasoning: true,
+		input: TEXT_AND_IMAGE_INPUT,
+		cost: { input: 0.15, output: 0.5, cacheRead: 0.03, cacheWrite: 0 },
+		contextWindow: 1048576,
+		maxTokens: 32768,
+	},
 ];
+
+// Metadata rules for live-discovered ids. Exact curated ids keep their full
+// entries; these prefixes attach verified prices and limits to new or
+// versioned ids (mistral-medium-2604, mistral-large-2610, deepseek-…). First
+// match wins.
+const LIVE_METADATA_RULES: Array<{ prefix: RegExp; metadata: Omit<(typeof MODELS)[number], "id"> }> = [
+	{ prefix: /^mistral-medium-26/, metadata: MODELS[0] },
+	{ prefix: /^mistral-large-26|^mistral-large-latest/, metadata: MODELS.find((m) => m.id === "mistral-large-latest")! },
+	{ prefix: /^mistral-small/, metadata: MODELS.find((m) => m.id === "mistral-small-latest")! },
+	{ prefix: /^devstral/, metadata: MODELS.find((m) => m.id === "devstral-medium-latest")! },
+	{ prefix: /^codestral(?!-embed|-mamba)/, metadata: MODELS.find((m) => m.id === "codestral-latest")! },
+	{ prefix: /^ministral-14b/, metadata: MODELS.find((m) => m.id === "ministral-14b-2512")! },
+	{ prefix: /^ministral-8b/, metadata: MODELS.find((m) => m.id === "ministral-8b-2512")! },
+	{ prefix: /^ministral-3b/, metadata: MODELS.find((m) => m.id === "ministral-3b-2512")! },
+	{ prefix: /^zai-glm-5-3-flash/, metadata: MODELS.find((m) => m.id === "zai-glm-5-3-flash")! },
+	{ prefix: /^zai-glm/, metadata: MODELS.find((m) => m.id === "zai-glm-5-3")! },
+	{
+		prefix: /^deepseek-v/,
+		metadata: {
+			name: "DeepSeek V4.1 Flash via Mistral (subscription)",
+			reasoning: true,
+			input: TEXT_AND_IMAGE_INPUT,
+			cost: { input: 0.3, output: 1.2, cacheRead: 0.007, cacheWrite: 0 },
+			contextWindow: 1048576,
+			maxTokens: 32768,
+		},
+	},
+];
+
+// Live ids that are not chat-completion models (OCR, audio, embeddings,
+// moderation, time series, code embeddings) never belong in the catalog.
+const NON_CHAT_ID = /embed|ocr|voxtral|tts|transcribe|moderation|shieldstral|timestral|codestral-mamba/;
 
 // Cheapest capable model per OMP role, for /mistral-optimise. Roles follow
 // OMP's modelRoles names; every pick is the least expensive model that still
@@ -308,6 +350,60 @@ const CACHE_TIPS = [
 	"No subscription? Set MISTRAL_API_KEY and use mistral-api/ selectors instead; the catalog and prices are identical.",
 ];
 
+const DEFAULT_CONTEXT_WINDOW = 128000;
+const DEFAULT_MAX_TOKENS = 32768;
+
+/**
+ * Fetch Mistral's live model list and merge it with the curated catalog:
+ * exact curated ids keep their verified entries; other chat ids get prices
+ * and limits from the prefix rules; genuinely unknown ids appear with
+ * conservative defaults and a zero cost (unpriced until curated); curated
+ * ids missing from the live list (plan-gated) remain as fallbacks. Non-chat
+ * ids (OCR, audio, embeddings, moderation, time series) are dropped.
+ */
+async function fetchLiveModels(apiKey: string | undefined): Promise<unknown[]> {
+	const message = "Failed to fetch the Mistral model list";
+	const response = await fetch(`${BASE_URL}/models`, {
+		headers: apiKey ? { Authorization: `Bearer ${apiKey}` } : {},
+	});
+	if (!response.ok) throw new Error(`${message}: HTTP ${response.status}`);
+	const payload = asRecord(await readJson(response, message), message);
+	const data = payload.data;
+	if (!Array.isArray(data)) throw new Error(`${message}: malformed JSON response`);
+
+	const seen = new Set<string>();
+	const live: unknown[] = [];
+	for (const entry of data) {
+		const record = asRecord(entry, message);
+		const id = requiredString(record, "id", message);
+		if (seen.has(id) || NON_CHAT_ID.test(id)) continue;
+		seen.add(id);
+		const curated = MODELS.find((model) => model.id === id);
+		if (curated) {
+			live.push(curated);
+			continue;
+		}
+		const rule = LIVE_METADATA_RULES.find((candidate) => candidate.prefix.test(id));
+		live.push(
+			rule
+				? { ...rule.metadata, id }
+				: {
+						id,
+						name: id,
+						reasoning: false,
+						input: TEXT_INPUT,
+						cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+						contextWindow: DEFAULT_CONTEXT_WINDOW,
+						maxTokens: DEFAULT_MAX_TOKENS,
+					},
+		);
+	}
+	for (const model of MODELS) {
+		if (!seen.has(model.id)) live.push(model);
+	}
+	return live;
+}
+
 function costTable(): string {
 	const rows = MODELS.map((model) => {
 		const cache = model.cost.cacheRead > 0 ? `$${model.cost.cacheRead}` : "-";
@@ -323,6 +419,7 @@ export default function mistralSubscription(pi: ExtensionAPI) {
 		authHeader: true,
 		oauth: mistralOAuth,
 		models: MODELS,
+		fetchDynamicModels: fetchLiveModels,
 	});
 
 	// The same Mistral-native catalog over the normal API-key route for users
@@ -334,6 +431,7 @@ export default function mistralSubscription(pi: ExtensionAPI) {
 		api: "openai-completions",
 		authHeader: true,
 		apiKey: "MISTRAL_API_KEY",
+		fetchDynamicModels: fetchLiveModels,
 		models: MODELS.map((model) => ({
 			...model,
 			name: model.name.replace(" (subscription)", " (API)"),

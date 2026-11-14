@@ -1,6 +1,6 @@
 {
 	"name": "omp-mistral-subscription",
-	"version": "0.5.0",
+	"version": "0.6.0",
 	"description": "Mistral models for OMP: subscription (browser sign-in, plan-quota billing) or standard API key, with cost and prompt-cache optimisations.",
 	"license": "MIT",
 	"type": "module",
