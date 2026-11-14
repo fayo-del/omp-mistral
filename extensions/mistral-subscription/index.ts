@@ -22,6 +22,7 @@ import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent";
 import { createHash, randomBytes } from "node:crypto";
 
 const PROVIDER_ID = "mistral-subscription";
+const API_PROVIDER_ID = "mistral-api";
 const BASE_URL = "https://api.mistral.ai/v1";
 
 const BROWSER_AUTH_BASE_URL = "https://console.mistral.ai";
@@ -272,20 +273,6 @@ const MODELS = [
 		contextWindow: 131072,
 		maxTokens: 32768,
 	},
-	// Z.ai models hosted by Mistral (owned_by mistralai, billing_model_name
-	// zai-glm-*). No thinking surface is declared: Mistral exposes no
-	// documented reasoning_effort control for them. zai-glm-5-2 is not
-	// listed: deprecated since 2026-09-29, removed 2026-10-31, superseded
-	// by GLM 5.3.
-	{
-		id: "zai-glm-5-3",
-		name: "Z.ai GLM 5.3 via Mistral (subscription)",
-		reasoning: true,
-		input: TEXT_INPUT,
-		cost: { input: 1.4, output: 4.4, cacheRead: 0.14, cacheWrite: 0 },
-		contextWindow: 1048576,
-		maxTokens: 32768,
-	},
 ];
 
 // Cheapest capable model per OMP role, for /mistral-optimise. Roles follow
@@ -305,6 +292,7 @@ const CACHE_TIPS = [
 	"Keep the system prompt and tool list identical across requests in a session so the prefix stays cacheable.",
 	"Thinking defaults to low (maps to reasoning_effort none); switch with /model or :high only when needed.",
 	"Route background work to task/smol roles instead of the default model; see /mistral-optimise.",
+	"No subscription? Set MISTRAL_API_KEY and use mistral-api/ selectors instead; the catalog and prices are identical.",
 ];
 
 function costTable(): string {
@@ -322,6 +310,21 @@ export default function mistralSubscription(pi: ExtensionAPI) {
 		authHeader: true,
 		oauth: mistralOAuth,
 		models: MODELS,
+	});
+
+	// The same Mistral-native catalog over the normal API-key route for users
+	// without a subscription, or who prefer pay-as-you-go billing. The key is
+	// resolved from the MISTRAL_API_KEY environment variable; without it the
+	// provider simply shows up as not configured.
+	pi.registerProvider(API_PROVIDER_ID, {
+		baseUrl: BASE_URL,
+		api: "openai-completions",
+		authHeader: true,
+		apiKey: "MISTRAL_API_KEY",
+		models: MODELS.map((model) => ({
+			...model,
+			name: model.name.replace(" (subscription)", " (API)"),
+		})),
 	});
 
 	pi.registerCommand("mistral-subscription-status", {

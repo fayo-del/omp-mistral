@@ -2,15 +2,16 @@
 
 # omp-mistral-subscription
 
-**Use your Mistral Vibe subscription in [OMP](https://github.com/can1357/oh-my-pi).**
+**Use Mistral's own models in [OMP](https://github.com/can1357/oh-my-pi).**
 
 Browser sign-in on `console.mistral.ai`, then code with Mistral Medium 3.5,
-Devstral 2, or Z.ai GLM 5.3, billed on your plan's monthly quota, not on
-pay-as-you-go API credits.
+Devstral 2, or Codestral, billed on your plan's monthly quota, not on
+pay-as-you-go API credits. A second provider, `mistral-api`, offers the same
+Mistral-native catalog over a standard `MISTRAL_API_KEY`.
 
 [![OMP extension](https://img.shields.io/badge/OMP-extension-8A2BE2)](https://github.com/can1357/oh-my-pi)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
-[![Models: 9](https://img.shields.io/badge/models-9-blue)](#models)
+[![Models: 8](https://img.shields.io/badge/models-8-blue)](#models)
 
 </div>
 
@@ -71,6 +72,18 @@ Then select a model:
 /model mistral-subscription/mistral-medium-2604
 ```
 
+**Without a subscription**, export a standard API key instead and use the
+`mistral-api` provider; usage then bills as normal pay-as-you-go API credit:
+
+```sh
+export MISTRAL_API_KEY=...
+omp --model mistral-api/mistral-medium-2604 "Reply OK"
+```
+
+Both providers expose the identical Mistral-native catalog and prices, so
+role routing and cost commands apply to either; only the selector prefix
+(`mistral-subscription/` or `mistral-api/`) and the billing route differ.
+
 Switch models with `/model`, inspect the provider with
 `/mistral-subscription-status`, see token costs with `/mistral-costs`, get
 the cheapest routing with `/mistral-optimise`, and revoke access with
@@ -88,9 +101,8 @@ the cheapest routing with `/mistral-optimise`, and revoke access with
 | `ministral-14b-2512` | Ministral 3 14B | 262k | no | yes | 0.20, 0.20 |
 | `ministral-8b-2512` | Ministral 3 8B | 131k | no | yes | 0.15, 0.15 |
 | `ministral-3b-2512` | Ministral 3 3B | 131k | no | yes | 0.10, 0.10 |
-| `zai-glm-5-3` | Z.ai GLM 5.3 (hosted by Mistral) | 1M | yes | no | 1.40, 4.40 |
 
-Model ids and limits were read from the account's own
+Only Mistral-native models are listed. Model ids and limits were read from the account's own
 `GET https://api.mistral.ai/v1/models` response and cross-checked against
 Mistral's models overview and pricing pages.
 
@@ -98,11 +110,8 @@ Notes:
 
 - Costs are Mistral's public list prices, reported as a **notional** spend.
   The subscription plan covers these calls, so no invoice matches the figure.
-- `zai-glm-5-2` is intentionally absent: Mistral deprecated it on 2026-09-29
-  and removes it on 2026-10-31, replaced by GLM 5.3.
-- No thinking surface is declared for `zai-glm-5-3`: Mistral documents no
-  `reasoning_effort` control for it. The parameter is accepted by the API
-  but its effect is unverified.
+- Third-party models hosted by Mistral (for example Z.ai GLM) are
+  intentionally excluded: this project exposes only Mistral-native models.
 
 ## Cost optimisation and prompt caching
 
