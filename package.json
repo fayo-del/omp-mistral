@@ -1,6 +1,6 @@
 {
 	"name": "omp-mistral-subscription",
-	"version": "0.2.0",
+	"version": "0.3.0",
 	"description": "Mistral Vibe subscription provider for OMP: browser sign-in on console.mistral.ai, plan-quota billing, Mistral and Z.ai GLM models.",
 	"license": "MIT",
 	"type": "module",
