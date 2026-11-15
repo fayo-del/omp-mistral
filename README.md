@@ -142,30 +142,35 @@ announces something new.
 
 ## Cost optimisation and prompt caching
 
-Mistral bills cached input at **10% of the input rate** and cache writes are
-free. Prompt caching is **automatic** on the API: any stable, long prompt
-prefix (system prompt, tool definitions, early conversation turns) is reused
-across requests without configuration. The extension declares each model's
-`cacheRead` rate so OMP accounts cached tokens at the discounted price.
+Mistral bills cached input at a discount — typically **10% of the input
+rate**, though GLM 5.3 Flash is $0.03/M and DeepSeek V4.1 Flash $0.007/M —
+and cache writes are free. Cache hits are automatic on Mistral's side, but
+they need a stable `prompt_cache_key` for cache affinity; OMP sends the
+session id as that key for these models. The extension declares each model's
+`cacheRead` rate so OMP accounts cached tokens at the discounted price, and
+`/mistral-credits` reports the observed hit rate and the dollars saved versus
+uncached input.
 
-To maximise cache hits:
+Pick any model you want — the cheapest way to run it is caching plus role
+routing, not downgrading the model:
 
-- keep the system prompt and tool list identical across requests in a
-  session;
+- keep one session per task so the `prompt_cache_key` and prefix stay stable;
+- keep the system prompt and tool list identical across requests;
 - avoid reordering or editing early conversation turns;
 - thinking defaults to `low` (mapped to `reasoning_effort: none`), the
-  cheapest setting — raise it per task only when needed.
+  cheapest setting — raise it per task only when needed;
+- route subagents, titles, and commits to cheaper roles.
 
 Run `/mistral-optimise` in a session to print a ready-to-paste
-`~/.omp/agent/config.yml` snippet that routes OMP roles to the cheapest
-capable model:
+`~/.omp/agent/config.yml` snippet. Replace the `default`/`plan` entries with
+your chosen model; the other roles are the cheapest capable picks:
 
 ```yaml
 modelRoles:
-  default: mistral-subscription/mistral-medium-2604
-  plan: mistral-subscription/mistral-medium-2604
-  task: mistral-subscription/codestral-latest      # 5x cheaper in, 8x cheaper out
-  smol: mistral-subscription/ministral-3b-2512     # cheapest model in the catalog
+  default: mistral-subscription/mistral-medium-2604 # replace with your model
+  plan: mistral-subscription/mistral-medium-2604    # usually the same as default
+  task: mistral-subscription/zai-glm-5-3-flash      # cheapest 1M-context reasoning model
+  smol: mistral-subscription/ministral-3b-2512      # cheapest model in the catalog
   commit: mistral-subscription/ministral-3b-2512
   title: mistral-subscription/ministral-3b-2512
 fallbackChains:
@@ -173,8 +178,8 @@ fallbackChains:
     - mistral-subscription/mistral-medium-2604
     - mistral-subscription/mistral-small-latest
   task:
+    - mistral-subscription/zai-glm-5-3-flash
     - mistral-subscription/codestral-latest
-    - mistral-subscription/ministral-8b-2512
 ```
 
 Run `/mistral-costs` for the full per-model cost table, cached-input rates
@@ -219,13 +224,15 @@ response's token usage in a local ledger
 table:
 
 ```text
-/mistral-credits        # per-model tokens (in/out/cached) + estimated price
+/mistral-credits        # per-model tokens (in/out/cached), cache hit rate, price, savings
 /mistral-credits reset  # clear the ledger
 ```
 
 For `mistral-api` the estimate approximates your pay-as-you-go spend. For the
 subscription the figure is the notional list-price equivalent of what this
-install consumed; `/usage` shows the plan's actual budget percentage.
+install consumed; `/usage` shows the plan's actual budget percentage. The
+`saved` figure is what prompt caching avoided versus billing every prompt
+token at the full input rate.
 
 ## Billing
 

@@ -238,11 +238,22 @@ const MISTRAL_THINKING = {
 	effortMap: { low: "none", medium: "high", high: "high", xhigh: "high" },
 } as NonNullable<ProviderModelConfig["thinking"]>;
 
+// Mistral derives cache affinity from the top-level `prompt_cache_key`; without
+// it only replica-local implicit cache is reachable. OMP sends the key when
+// this compat axis is on, using the stable session id. The sparse compat type
+// in this OMP version omits the resolved-only axis, so assert it.
+const MISTRAL_COMPAT = {
+	supportsMultipleSystemMessages: true,
+	supportsPromptCacheKey: true,
+} as unknown as ProviderModelConfig["compat"];
+
 // Mistral's public list prices, USD per million tokens (docs.mistral.ai
-// "API pricing"). Cached input bills at 10% of the input price; cache writes
-// are free. The subscription covers actual spend, so OMP reports a notional
-// figure, but relative differences between models still guide routing.
-const MODELS: ProviderModelConfig[] = [
+// "API pricing"). Cached input bills at each model's published cached-input
+// rate (often 10% of input, but GLM 5.3 Flash is $0.03 and DeepSeek V4.1
+// Flash $0.007); cache writes are free. The subscription covers actual spend,
+// so OMP reports a notional figure, but relative differences between models
+// still guide routing.
+const MODELS: ProviderModelConfig[] = ([
 	{
 		id: "mistral-medium-2604",
 		name: "Mistral Medium 3.5 (subscription)",
@@ -340,7 +351,10 @@ const MODELS: ProviderModelConfig[] = [
 		contextWindow: 1048576,
 		maxTokens: 32768,
 	},
-];
+] satisfies ProviderModelConfig[]).map((model) => ({
+	...model,
+	compat: MISTRAL_COMPAT,
+}));
 
 // Metadata rules for live-discovered ids. Exact curated ids keep their full
 // entries; these prefixes attach verified prices and limits to new or
@@ -366,6 +380,7 @@ const LIVE_METADATA_RULES: Array<{ prefix: RegExp; metadata: Omit<ProviderModelC
 			cost: { input: 0.3, output: 1.2, cacheRead: 0.007, cacheWrite: 0 },
 			contextWindow: 1048576,
 			maxTokens: 32768,
+			compat: MISTRAL_COMPAT,
 		},
 	},
 ];
@@ -374,23 +389,24 @@ const LIVE_METADATA_RULES: Array<{ prefix: RegExp; metadata: Omit<ProviderModelC
 // moderation, time series, code embeddings) never belong in the catalog.
 const NON_CHAT_ID = /embed|ocr|voxtral|tts|transcribe|moderation|shieldstral|timestral|codestral-mamba/;
 
-// Cheapest capable model per OMP role, for /mistral-optimise. Roles follow
-// OMP's modelRoles names; every pick is the least expensive model that still
-// handles the role's workload.
+// Cheapest capable model per OMP role, for /mistral-optimise. The default and
+// plan roles stay the user's choice; the rest move background work off the
+// chosen model so a session costs the least without changing what answers.
 const RECOMMENDED_ROLES = [
-	["default", "mistral-subscription/mistral-medium-2604", "flagship coding; raise thinking effort only for hard tasks"],
-	["plan", "mistral-subscription/mistral-medium-2604", "planning benefits from reasoning; keep effort low while drafting"],
-	["task", "mistral-subscription/codestral-latest", "subagents and background code work; 5x cheaper in, 8x cheaper out than Medium"],
+	["default", "mistral-subscription/mistral-medium-2604", "your choice; replace with the model you want to use"],
+	["plan", "mistral-subscription/mistral-medium-2604", "usually the same as default; reasoning helps while planning"],
+	["task", "mistral-subscription/zai-glm-5-3-flash", "subagents and background code work; cheapest 1M-context reasoning model"],
 	["smol", "mistral-subscription/ministral-3b-2512", "titles, labels, trivial calls; cheapest model in the catalog"],
 	["commit", "mistral-subscription/ministral-3b-2512", "commit messages are short and formulaic"],
 	["title", "mistral-subscription/ministral-3b-2512", "session titles need a few cheap tokens"],
 ];
 
 const CACHE_TIPS = [
-	"Prompt caching is automatic on Mistral for long stable prefixes; cached input bills at 10% of the input rate.",
+	"OMP sends a stable prompt_cache_key per session, which is Mistral's documented cache affinity; keep one session per task.",
+	"Cached input bills at each model's cacheRead rate (typically 10% of input); /mistral-credits shows cached tokens and the cache hit rate.",
 	"Keep the system prompt and tool list identical across requests in a session so the prefix stays cacheable.",
 	"Thinking defaults to low (maps to reasoning_effort none); switch with /model or :high only when needed.",
-	"Route background work to task/smol roles instead of the default model; see /mistral-optimise.",
+	"Route background work to task/smol roles instead of your chosen default; see /mistral-optimise.",
 	"No subscription? Set MISTRAL_API_KEY and use mistral-api/ selectors instead; the catalog and prices are identical.",
 ];
 
@@ -439,6 +455,7 @@ async function fetchLiveModels(apiKey: string | undefined): Promise<ProviderMode
 						cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
 						contextWindow: DEFAULT_CONTEXT_WINDOW,
 						maxTokens: DEFAULT_MAX_TOKENS,
+						compat: MISTRAL_COMPAT,
 					},
 		);
 	}
@@ -777,17 +794,32 @@ export default function mistralSubscription(pi: ExtensionAPI) {
 				return;
 			}
 			let total = 0;
+			let totalSaved = 0;
 			const rows = entries.map(([model, usage]) => {
+				const rates = metadataForModel(model)?.cost;
 				const price = estimatePrice(model, usage);
 				if (price !== undefined) total += price;
+				const promptTokens = usage.input + usage.cacheRead;
+				const hitRate = promptTokens > 0 ? (usage.cacheRead / promptTokens) * 100 : 0;
+				const uncached =
+					rates === undefined
+						? undefined
+						: (promptTokens * rates.input +
+								usage.output * rates.output +
+								usage.cacheWrite * rates.cacheWrite) /
+							1_000_000;
+				const saved = price !== undefined && uncached !== undefined ? uncached - price : undefined;
+				if (saved !== undefined) totalSaved += saved;
 				const priceText = price === undefined ? "unpriced" : `$${price.toFixed(4)}`;
-				return `${model.padEnd(26)} in ${usage.input.toLocaleString("en-US")}  out ${usage.output.toLocaleString("en-US")}  cached ${usage.cacheRead.toLocaleString("en-US")}  est ${priceText}`;
+				const savedText = saved === undefined ? "" : `  saved $${saved.toFixed(4)}`;
+				return `${model.padEnd(26)} in ${usage.input.toLocaleString("en-US")}  out ${usage.output.toLocaleString("en-US")}  cached ${usage.cacheRead.toLocaleString("en-US")} (${hitRate.toFixed(0)}% hit)  est ${priceText}${savedText}`;
 			});
 			ctx.ui.notify(
 				[
 					"Mistral token usage recorded by this OMP install (ledger: ~/.omp/agent/mistral-usage.json):",
 					...rows.map((row) => `  ${row}`),
 					`Estimated price at list rates: $${total.toFixed(4)}`,
+					`Saved by prompt caching vs uncached input: $${totalSaved.toFixed(4)}`,
 					"",
 					"Run /usage for live organization-wide API and Vibe Code budgets from Mistral's billing endpoints.",
 					"Subscription: this ledger is what this install sent; /usage shows the plan's actual budget consumption.",
@@ -803,7 +835,7 @@ export default function mistralSubscription(pi: ExtensionAPI) {
 		description: "Show per-model token costs, including cached-input rates",
 		handler: async (_args, ctx) => {
 			ctx.ui.notify(
-				`${PROVIDER_ID} notional costs (USD per million tokens, list prices):\n${costTable()}\nCached input bills at 10% of the input rate; cache writes are free. The Mistral plan covers actual spend.`,
+				`${PROVIDER_ID} notional costs (USD per million tokens, list prices):\n${costTable()}\nCached input bills at each model's cacheRead rate (typically 10% of input; see the table). Cache writes are free. OMP sends a stable prompt_cache_key per session so Mistral can reuse the prefix. The Mistral plan covers actual spend.`,
 				"info",
 			);
 		},
@@ -814,7 +846,7 @@ export default function mistralSubscription(pi: ExtensionAPI) {
 		handler: async (_args, ctx) => {
 			const roles = RECOMMENDED_ROLES.map(([role, selector, why]) => `  ${role}: ${selector}  # ${why}`).join("\n");
 			const snippet = [
-				"Add to ~/.omp/agent/config.yml:",
+				"Add to ~/.omp/agent/config.yml (keep your preferred default model):",
 				"",
 				"modelRoles:",
 				roles,
@@ -823,8 +855,8 @@ export default function mistralSubscription(pi: ExtensionAPI) {
 				"    - mistral-subscription/mistral-medium-2604",
 				"    - mistral-subscription/mistral-small-latest",
 				"  task:",
+				"    - mistral-subscription/zai-glm-5-3-flash",
 				"    - mistral-subscription/codestral-latest",
-				"    - mistral-subscription/ministral-8b-2512",
 				"",
 				"Then reload with /model or restart omp.",
 			].join("\n");
