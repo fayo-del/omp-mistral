@@ -16,17 +16,33 @@
  * Model costs are Mistral's public list prices (USD per million tokens) for the
  * same models, so OMP reports a notional spend. The subscription plan covers
  * these calls, so no invoice matches the figure.
+ *
+ * `/usage` is backed by Mistral's documented billing endpoints
+ * (`GET /v1/billing/budget` and `GET /v1/billing/subscription`), which report
+ * the organization's API and Vibe Code budgets for the current billing period.
+ * The local ledger behind `/mistral-credits` remains as a per-install,
+ * per-model token record.
  */
 
-import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent";
+import type { ExtensionAPI, ProviderModelConfig } from "@oh-my-pi/pi-coding-agent";
+import type {
+	UsageFetchContext,
+	UsageFetchParams,
+	UsageLimit,
+	UsageProvider,
+	UsageReport,
+	UsageStatus,
+} from "@oh-my-pi/pi-ai";
 import { createHash, randomBytes } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 
 const PROVIDER_ID = "mistral-subscription";
 const API_PROVIDER_ID = "mistral-api";
 const BASE_URL = "https://api.mistral.ai/v1";
+const BUDGET_URL = `${BASE_URL}/billing/budget`;
+const SUBSCRIPTION_URL = `${BASE_URL}/billing/subscription`;
 
 const BROWSER_AUTH_BASE_URL = "https://console.mistral.ai";
 const BROWSER_AUTH_API_BASE_URL = "https://console.mistral.ai/api";
@@ -62,6 +78,30 @@ function asRecord(value: unknown, message: string): Record<string, unknown> {
 	return value as Record<string, unknown>;
 }
 
+function asOptionalRecord(value: unknown): Record<string, unknown> | undefined {
+	return typeof value === "object" && value !== null && !Array.isArray(value)
+		? (value as Record<string, unknown>)
+		: undefined;
+}
+
+function finiteNumber(value: unknown): number | undefined {
+	return typeof value === "number" && Number.isFinite(value) ? value : undefined;
+}
+
+function parseTimestamp(value: unknown): number | undefined {
+	if (typeof value !== "string" || value.length === 0) return undefined;
+	const parsed = Date.parse(value);
+	return Number.isFinite(parsed) ? parsed : undefined;
+}
+
+/** Same thresholds OMP uses for every provider status badge. */
+function usageStatus(usedFraction: number | undefined): UsageStatus {
+	if (usedFraction === undefined) return "unknown";
+	if (usedFraction >= 1) return "exhausted";
+	if (usedFraction >= 0.9) return "warning";
+	return "ok";
+}
+
 function requiredString(record: Record<string, unknown>, field: string, message: string): string {
 	const value = record[field];
 	if (typeof value === "string" && value.length > 0) return value;
@@ -72,7 +112,8 @@ function requiredString(record: Record<string, unknown>, field: string, message:
 function assertUrlUnder(value: string, baseUrl: string, message: string): string {
 	const url = new URL(value);
 	const base = new URL(baseUrl);
-	if (url.origin !== base.origin || !url.pathname.startsWith(base.pathname.replace(/\/$/, ""))) {
+	const basePath = base.pathname.replace(/\/$/, "");
+	if (url.origin !== base.origin || (url.pathname !== basePath && !url.pathname.startsWith(`${basePath}/`))) {
 		throw new Error(`${message}: unexpected URL ${value}`);
 	}
 	return value;
@@ -186,8 +227,8 @@ const mistralOAuth = {
 	},
 };
 
-const TEXT_AND_IMAGE_INPUT = ["text", "image"];
-const TEXT_INPUT = ["text"];
+const TEXT_AND_IMAGE_INPUT: ProviderModelConfig["input"] = ["text", "image"];
+const TEXT_INPUT: ProviderModelConfig["input"] = ["text"];
 // Mistral accepts reasoning_effort values "none" and "high" only. The default
 // is "low" because it maps to "none": cheapest option until a task needs it.
 const MISTRAL_THINKING = {
@@ -195,13 +236,13 @@ const MISTRAL_THINKING = {
 	efforts: ["low", "medium", "high", "xhigh"],
 	defaultLevel: "low",
 	effortMap: { low: "none", medium: "high", high: "high", xhigh: "high" },
-};
+} as NonNullable<ProviderModelConfig["thinking"]>;
 
 // Mistral's public list prices, USD per million tokens (docs.mistral.ai
 // "API pricing"). Cached input bills at 10% of the input price; cache writes
 // are free. The subscription covers actual spend, so OMP reports a notional
 // figure, but relative differences between models still guide routing.
-const MODELS = [
+const MODELS: ProviderModelConfig[] = [
 	{
 		id: "mistral-medium-2604",
 		name: "Mistral Medium 3.5 (subscription)",
@@ -305,7 +346,7 @@ const MODELS = [
 // entries; these prefixes attach verified prices and limits to new or
 // versioned ids (mistral-medium-2604, mistral-large-2610, deepseek-…). First
 // match wins.
-const LIVE_METADATA_RULES: Array<{ prefix: RegExp; metadata: Omit<(typeof MODELS)[number], "id"> }> = [
+const LIVE_METADATA_RULES: Array<{ prefix: RegExp; metadata: Omit<ProviderModelConfig, "id"> }> = [
 	{ prefix: /^mistral-medium-26/, metadata: MODELS[0] },
 	{ prefix: /^mistral-large-26|^mistral-large-latest/, metadata: MODELS.find((m) => m.id === "mistral-large-latest")! },
 	{ prefix: /^mistral-small/, metadata: MODELS.find((m) => m.id === "mistral-small-latest")! },
@@ -364,7 +405,7 @@ const DEFAULT_MAX_TOKENS = 32768;
  * ids missing from the live list (plan-gated) remain as fallbacks. Non-chat
  * ids (OCR, audio, embeddings, moderation, time series) are dropped.
  */
-async function fetchLiveModels(apiKey: string | undefined): Promise<unknown[]> {
+async function fetchLiveModels(apiKey: string | undefined): Promise<ProviderModelConfig[]> {
 	const message = "Failed to fetch the Mistral model list";
 	const response = await fetch(`${BASE_URL}/models`, {
 		headers: apiKey ? { Authorization: `Bearer ${apiKey}` } : {},
@@ -375,7 +416,7 @@ async function fetchLiveModels(apiKey: string | undefined): Promise<unknown[]> {
 	if (!Array.isArray(data)) throw new Error(`${message}: malformed JSON response`);
 
 	const seen = new Set<string>();
-	const live: unknown[] = [];
+	const live: ProviderModelConfig[] = [];
 	for (const entry of data) {
 		const record = asRecord(entry, message);
 		const id = requiredString(record, "id", message);
@@ -407,21 +448,50 @@ async function fetchLiveModels(apiKey: string | undefined): Promise<unknown[]> {
 	return live;
 }
 
-// Local usage ledger: Mistral publishes no public quota endpoint (verified
-// against the official mistralai SDK), so the extension records token usage
-// itself and prices it with the verified rate table. For subscription users
-// the figure is the notional list-price equivalent of the plan quota spent;
-// the real quota percentage is visible at console.mistral.ai under
-// Code > CLI > View organization usage.
-type UsageLedger = Record<string, { input: number; output: number; cacheRead: number; cacheWrite: number }>;
+// Local usage ledger: `/usage` reads Mistral's live billing endpoints, while
+// this ledger records token usage per model for `/mistral-credits`. The two
+// answer different questions: billing budgets are organization-wide, the
+// ledger is what this OMP install actually sent. For subscription users the
+// ledger's price is the notional list-price equivalent of plan quota spent.
+type TokenUsage = { input: number; output: number; cacheRead: number; cacheWrite: number };
+type UsageLedger = Record<string, TokenUsage>;
 
 const LEDGER_PATH = join(homedir(), ".omp", "agent", "mistral-usage.json");
 const MISTRAL_PROVIDER_IDS = new Set([PROVIDER_ID, API_PROVIDER_ID]);
+const USD = new Intl.NumberFormat("en-US", {
+	style: "currency",
+	currency: "USD",
+	minimumFractionDigits: 2,
+	maximumFractionDigits: 3,
+});
 
 function readLedger(): UsageLedger {
 	try {
-		const parsed = JSON.parse(readFileSync(LEDGER_PATH, "utf8")) as unknown;
-		if (typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)) return parsed as UsageLedger;
+		const parsed = asOptionalRecord(JSON.parse(readFileSync(LEDGER_PATH, "utf8")) as unknown);
+		if (!parsed) return {};
+		const ledger: UsageLedger = {};
+		for (const [model, raw] of Object.entries(parsed)) {
+			const entry = asOptionalRecord(raw);
+			if (!entry) continue;
+			const input = finiteNumber(entry.input);
+			const output = finiteNumber(entry.output);
+			const cacheRead = finiteNumber(entry.cacheRead);
+			const cacheWrite = finiteNumber(entry.cacheWrite);
+			if (
+				input === undefined ||
+				output === undefined ||
+				cacheRead === undefined ||
+				cacheWrite === undefined ||
+				input < 0 ||
+				output < 0 ||
+				cacheRead < 0 ||
+				cacheWrite < 0
+			) {
+				continue;
+			}
+			ledger[model] = { input, output, cacheRead, cacheWrite };
+		}
+		return ledger;
 	} catch {
 		// Missing or unreadable ledger starts empty.
 	}
@@ -429,12 +499,20 @@ function readLedger(): UsageLedger {
 }
 
 function writeLedger(ledger: UsageLedger): void {
-	const dir = join(LEDGER_PATH, "..");
-	if (!existsSync(dir)) mkdirSync(dir, { recursive: true });
-	writeFileSync(LEDGER_PATH, JSON.stringify(ledger, null, "\t"));
+	mkdirSync(join(LEDGER_PATH, ".."), { recursive: true });
+	const payload = JSON.stringify(ledger, null, "\t");
+	const temporary = `${LEDGER_PATH}.${process.pid}.tmp`;
+	try {
+		writeFileSync(temporary, payload);
+		renameSync(temporary, LEDGER_PATH);
+	} catch {
+		rmSync(temporary, { force: true });
+		writeFileSync(LEDGER_PATH, payload);
+	}
 }
 
-function recordUsage(model: string, usage: { input: number; output: number; cacheRead: number; cacheWrite: number }): void {
+function recordUsage(model: string, usage: TokenUsage): void {
+	if (usage.input + usage.output + usage.cacheRead + usage.cacheWrite <= 0) return;
 	const ledger = readLedger();
 	const entry = ledger[model] ?? { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
 	entry.input += usage.input;
@@ -445,8 +523,15 @@ function recordUsage(model: string, usage: { input: number; output: number; cach
 	writeLedger(ledger);
 }
 
-function estimatePrice(model: string, usage: { input: number; output: number; cacheRead: number; cacheWrite: number }): number | undefined {
-	const rates = MODELS.find((candidate) => candidate.id === model)?.cost;
+/** Curated entries first, then the same prefix rules used for live-discovered ids. */
+function metadataForModel(id: string): Omit<ProviderModelConfig, "id"> | undefined {
+	const curated = MODELS.find((model) => model.id === id);
+	if (curated) return curated;
+	return LIVE_METADATA_RULES.find((rule) => rule.prefix.test(id))?.metadata;
+}
+
+function estimatePrice(model: string, usage: TokenUsage): number | undefined {
+	const rates = metadataForModel(model)?.cost;
 	if (!rates) return undefined;
 	return (
 		(usage.input * rates.input +
@@ -458,12 +543,167 @@ function estimatePrice(model: string, usage: { input: number; output: number; ca
 }
 
 function costTable(): string {
-	const rows = MODELS.map((model) => {
-		const cache = model.cost.cacheRead > 0 ? `$${model.cost.cacheRead}` : "-";
-		return `${model.id.padEnd(26)} $${String(model.cost.input).padEnd(6)} $${String(model.cost.output).padEnd(6)} ${cache}`;
-	});
-	return ["id                         in/M   out/M  cache/M", ...rows].join("\n");
+	const idWidth = Math.max("id".length, ...MODELS.map((model) => model.id.length));
+	const header = [
+		"id".padEnd(idWidth),
+		"in/M".padStart(8),
+		"out/M".padStart(8),
+		"cache/M".padStart(9),
+	].join("  ");
+	const rows = MODELS.map((model) =>
+		[
+			model.id.padEnd(idWidth),
+			USD.format(model.cost.input).padStart(8),
+			USD.format(model.cost.output).padStart(8),
+			(model.cost.cacheRead > 0 ? USD.format(model.cost.cacheRead) : "-").padStart(9),
+		].join("  "),
+	);
+	return [header, ...rows].join("\n");
 }
+
+// Live billing budgets for `/usage`. Mistral documents both endpoints in its
+// OpenAPI spec (billing_api_public_get_budget / _get_subscription); the key
+// needs the see_org_inference_usage permission, which Vibe sign-in keys have.
+const BUDGET_WINDOWS = [
+	{ key: "api_budget", label: "API budget" },
+	{ key: "vibe_budget", label: "Vibe Code budget" },
+] as const;
+
+function buildUsageLimit(
+	provider: string,
+	window: (typeof BUDGET_WINDOWS)[number],
+	raw: Record<string, unknown> | undefined,
+): UsageLimit | undefined {
+	const percentage = raw ? finiteNumber(raw.usage_percentage) : undefined;
+	if (percentage === undefined || percentage < 0) return undefined;
+	const usedFraction = percentage / 100;
+	const initial = raw ? finiteNumber(raw.initial_budget) : undefined;
+	const currency =
+		typeof raw?.currency === "string" && /^[A-Za-z]{3}$/.test(raw.currency)
+			? raw.currency.toUpperCase()
+			: undefined;
+	const notes: string[] = [];
+	if (initial !== undefined && initial > 0 && currency) {
+		const used = initial * (percentage / 100);
+		notes.push(`${currency} ${used.toFixed(2)} of ${currency} ${initial.toFixed(2)} used`);
+	} else {
+		notes.push("Budget amount unavailable; percentage only");
+	}
+	if (raw?.payg_enabled === true) notes.push("Pay-as-you-go overage enabled");
+	const resetAt = raw ? parseTimestamp(raw.reset_at) : undefined;
+	return {
+		id: `mistral:${window.key.replace("_", "-")}`,
+		label: window.label,
+		scope: { provider, shared: true },
+		window: {
+			id: "billing-period",
+			label: "Billing period",
+			...(resetAt !== undefined ? { resetsAt: resetAt } : {}),
+		},
+		amount: {
+			used: percentage,
+			limit: 100,
+			remaining: Math.max(100 - percentage, 0),
+			usedFraction,
+			remainingFraction: Math.max(1 - usedFraction, 0),
+			unit: "percent",
+		},
+		status: usageStatus(usedFraction),
+		...(notes.length > 0 ? { notes } : {}),
+	};
+}
+
+async function fetchMistralUsage(params: UsageFetchParams, ctx: UsageFetchContext): Promise<UsageReport | null> {
+	const token = params.credential.type === "oauth" ? params.credential.accessToken : params.credential.apiKey;
+	if (!token) return null;
+	const init: RequestInit = {
+		headers: { Accept: "application/json", Authorization: `Bearer ${token}` },
+		signal: params.signal,
+	};
+	const [budgetResult, subscriptionResult] = await Promise.allSettled([
+		ctx.fetch(BUDGET_URL, init),
+		ctx.fetch(SUBSCRIPTION_URL, init),
+	]);
+	if (budgetResult.status === "rejected") {
+		ctx.logger?.warn("Mistral budget fetch failed", { provider: params.provider, error: String(budgetResult.reason) });
+		return null;
+	}
+	const budgetResponse = budgetResult.value;
+	if (!budgetResponse.ok) {
+		ctx.logger?.warn("Mistral budget fetch failed", {
+			provider: params.provider,
+			status: budgetResponse.status,
+			statusText: budgetResponse.statusText,
+		});
+		return null;
+	}
+	let budgetPayload: unknown;
+	try {
+		budgetPayload = await budgetResponse.json();
+	} catch (error) {
+		ctx.logger?.warn("Mistral budget response was not JSON", { provider: params.provider, error: String(error) });
+		return null;
+	}
+	const budget = asOptionalRecord(budgetPayload);
+	if (!budget) return null;
+
+	let subscription: Record<string, unknown> | undefined;
+	if (subscriptionResult.status === "rejected") {
+		ctx.logger?.debug("Mistral subscription fetch failed", {
+			provider: params.provider,
+			error: String(subscriptionResult.reason),
+		});
+	} else if (subscriptionResult.value.ok) {
+		try {
+			subscription = asOptionalRecord(await subscriptionResult.value.json());
+		} catch (error) {
+			ctx.logger?.debug("Mistral subscription response was not JSON", { error: String(error) });
+		}
+	}
+	const planName =
+		typeof subscription?.plan_name === "string" && subscription.plan_name ? subscription.plan_name : undefined;
+	const limits: UsageLimit[] = [];
+	for (const window of BUDGET_WINDOWS) {
+		const limit = buildUsageLimit(params.provider, window, asOptionalRecord(budget[window.key]));
+		if (limit) limits.push(limit);
+	}
+	if (limits.length === 0) {
+		ctx.logger?.warn("Mistral billing response had no usable budgets", { provider: params.provider });
+		return null;
+	}
+	const notes = ["Mistral budgets are organization-wide and cover the current billing period."];
+	if (planName) notes.push(`Plan: ${planName}`);
+	if (subscription?.enterprise === true) notes.push("Enterprise organization");
+	return {
+		provider: params.provider,
+		fetchedAt: Date.now(),
+		limits,
+		notes,
+		metadata: {
+			...(params.credential.email ? { email: params.credential.email } : {}),
+			...(params.credential.accountId ? { accountId: params.credential.accountId } : {}),
+			...(params.credential.orgId ? { orgId: params.credential.orgId } : {}),
+			...(params.credential.orgName ? { orgName: params.credential.orgName } : {}),
+			...(planName ? { planName } : {}),
+			...(subscription?.payg_enabled === true ? { paygEnabled: true } : {}),
+			...(subscription?.vibe_payg_enabled === true ? { vibePaygEnabled: true } : {}),
+			...(subscription?.enterprise === true ? { enterprise: true } : {}),
+		},
+		raw: { budget: budgetPayload, subscription: subscription ?? null },
+	};
+}
+
+const MISTRAL_USAGE_BASE = {
+	cacheVersion: 1,
+	supports: (params: UsageFetchParams) =>
+		(params.provider === PROVIDER_ID || params.provider === API_PROVIDER_ID) &&
+		Boolean(params.credential.type === "oauth" ? params.credential.accessToken : params.credential.apiKey),
+	fetchUsage: fetchMistralUsage,
+};
+const mistralSubscriptionUsage: UsageProvider = { id: PROVIDER_ID, ...MISTRAL_USAGE_BASE };
+// `mistral-api` is normally configured by MISTRAL_API_KEY rather than a stored
+// row, so probe the key inference would send instead of only stored accounts.
+const mistralApiUsage: UsageProvider = { id: API_PROVIDER_ID, ...MISTRAL_USAGE_BASE, usesRequestKey: true };
 
 export default function mistralSubscription(pi: ExtensionAPI) {
 	pi.registerProvider(PROVIDER_ID, {
@@ -473,6 +713,7 @@ export default function mistralSubscription(pi: ExtensionAPI) {
 		oauth: mistralOAuth,
 		models: MODELS,
 		fetchDynamicModels: fetchLiveModels,
+		usage: mistralSubscriptionUsage,
 	});
 
 	// The same Mistral-native catalog over the normal API-key route for users
@@ -489,31 +730,30 @@ export default function mistralSubscription(pi: ExtensionAPI) {
 			...model,
 			name: model.name.replace(" (subscription)", " (API)"),
 		})),
+		usage: mistralApiUsage,
 	});
 
 	pi.registerCommand("mistral-subscription-status", {
 		description: "Show how the Mistral subscription provider is configured",
 		handler: async (_args, ctx) => {
 			ctx.ui.notify(
-				`${PROVIDER_ID}: browser sign-in on console.mistral.ai, models served from ${BASE_URL} over openai-completions.`,
+				`${PROVIDER_ID}: browser sign-in on console.mistral.ai, models served from ${BASE_URL} over openai-completions. Run /usage for live API and Vibe Code budgets.`,
 				"info",
 			);
 		},
 	});
 
-	// Track Mistral token usage for /mistral-credits. provider may arrive as
-	// an object with an id or as a plain string; both are handled.
+	// Track Mistral token usage for /mistral-credits. `message_end` also fires
+	// for non-assistant messages, so narrow before reading provider/model/usage.
 	pi.on("message_end", (event) => {
-		const provider = event.message.provider as unknown;
-		const providerId = typeof provider === "string" ? provider : ((provider as { id?: string } | null)?.id ?? "");
-		if (!MISTRAL_PROVIDER_IDS.has(providerId)) return;
-		const usage = event.message.usage;
-		if (!usage) return;
-		recordUsage(event.message.model, {
-			input: usage.input ?? 0,
-			output: usage.output ?? 0,
-			cacheRead: usage.cacheRead ?? 0,
-			cacheWrite: usage.cacheWrite ?? 0,
+		const message = event.message;
+		if (message.role !== "assistant") return;
+		if (!MISTRAL_PROVIDER_IDS.has(message.provider)) return;
+		recordUsage(message.model, {
+			input: message.usage.input ?? 0,
+			output: message.usage.output ?? 0,
+			cacheRead: message.usage.cacheRead ?? 0,
+			cacheWrite: message.usage.cacheWrite ?? 0,
 		});
 	});
 
@@ -526,32 +766,37 @@ export default function mistralSubscription(pi: ExtensionAPI) {
 				return;
 			}
 			const ledger = readLedger();
-			const entries = Object.entries(ledger).filter(([, usage]) => usage.input + usage.output + usage.cacheRead + usage.cacheWrite > 0);
+			const entries = Object.entries(ledger).filter(
+				([, usage]) => usage.input + usage.output + usage.cacheRead + usage.cacheWrite > 0,
+			);
 			if (entries.length === 0) {
-					ctx.ui.notify("No Mistral usage recorded yet. Use a mistral-subscription/ or mistral-api/ model, then run /mistral-credits again.", "info");
-					return;
+				ctx.ui.notify(
+					"No Mistral usage recorded yet. Use a mistral-subscription/ or mistral-api/ model, then run /mistral-credits again.",
+					"info",
+				);
+				return;
 			}
 			let total = 0;
 			const rows = entries.map(([model, usage]) => {
 				const price = estimatePrice(model, usage);
-			if (price !== undefined) total += price;
-			const priceText = price === undefined ? "unpriced" : `$${price.toFixed(4)}`;
-			return `${model.padEnd(26)} in ${usage.input.toLocaleString()}  out ${usage.output.toLocaleString()}  cached ${usage.cacheRead.toLocaleString()}  est ${priceText}`;
+				if (price !== undefined) total += price;
+				const priceText = price === undefined ? "unpriced" : `$${price.toFixed(4)}`;
+				return `${model.padEnd(26)} in ${usage.input.toLocaleString("en-US")}  out ${usage.output.toLocaleString("en-US")}  cached ${usage.cacheRead.toLocaleString("en-US")}  est ${priceText}`;
 			});
 			ctx.ui.notify(
 				[
-					"Mistral usage recorded by this OMP install (ledger: ~/.omp/agent/mistral-usage.json):",
+					"Mistral token usage recorded by this OMP install (ledger: ~/.omp/agent/mistral-usage.json):",
 					...rows.map((row) => `  ${row}`),
 					`Estimated price at list rates: $${total.toFixed(4)}`,
 					"",
-					"Mistral publishes no public quota endpoint, so remaining credits cannot be fetched.",
-					"Subscription: this estimate is the notional list-price equivalent of plan quota spent; see the real quota at console.mistral.ai > Code > CLI > View organization usage.",
+					"Run /usage for live organization-wide API and Vibe Code budgets from Mistral's billing endpoints.",
+					"Subscription: this ledger is what this install sent; /usage shows the plan's actual budget consumption.",
 					"mistral-api: this estimate approximates your pay-as-you-go spend.",
 					"Run /mistral-credits reset to clear the ledger.",
 				].join("\n"),
 				"info",
 			);
-			},
+		},
 	});
 
 	pi.registerCommand("mistral-costs", {

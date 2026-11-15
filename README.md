@@ -85,10 +85,11 @@ role routing and cost commands apply to either; only the selector prefix
 (`mistral-subscription/` or `mistral-api/`) and the billing route differ.
 
 Switch models with `/model`, inspect the provider with
-`/mistral-subscription-status`, see token costs with `/mistral-costs`, get
-the cheapest routing with `/mistral-optimise`, see recorded usage and its
-estimated price with `/mistral-credits`, and revoke access with
-`/logout` in the session plus a key revocation on the Mistral console.
+`/mistral-subscription-status`, see live plan budgets with `/usage`, see
+token costs with `/mistral-costs`, get the cheapest routing with
+`/mistral-optimise`, see recorded usage and its estimated price with
+`/mistral-credits`, and revoke access with `/logout` in the session plus a
+key revocation on the Mistral console.
 
 ## Models
 
@@ -180,13 +181,42 @@ Run `/mistral-costs` for the full per-model cost table, cached-input rates
 included. Since the subscription covers actual spend, these are notional
 figures — but the relative differences are what drive the routing above.
 
+### Live plan budgets: /usage
+
+`/usage` (and the terminal `omp usage`) shows the organization's Mistral
+**API** and **Vibe Code** budgets for the current billing period, read from
+Mistral's documented billing endpoints:
+
+- `GET https://api.mistral.ai/v1/billing/budget`
+- `GET https://api.mistral.ai/v1/billing/subscription`
+
+Each budget renders as a percentage bar with its reset date and, when Mistral
+reports a currency and initial budget, the spent amount. The subscription
+endpoint adds the plan name (`FREE`, `INDIVIDUAL`, `EDU`, `TEAM`), enterprise
+status, and pay-as-you-go flags. Both `mistral-subscription/` and
+`mistral-api/` credentials use the same probe; the key needs the
+`see_org_inference_usage` permission, which Vibe sign-in keys carry.
+`mistral-api` probes the key inference would send, so an env-only
+`MISTRAL_API_KEY` works without importing a credential.
+
+```text
+/usage                              # TUI dashboard for every provider
+omp usage --provider mistral-subscription
+omp usage --provider mistral-api --json
+```
+
+Budgets are organization-wide, so two OMP installs on the same account see
+the same numbers. If Mistral rejects the probe (missing permission, endpoint
+outage), `/usage` lists the account without a report and the local ledger
+below still works.
+
 ### Usage and estimated price: /mistral-credits
 
-Mistral publishes no public quota or usage endpoint (verified against the
-official `mistralai` SDK), so remaining credits cannot be fetched from the
-API. Instead, the extension records every Mistral response's token usage in a
-local ledger (`~/.omp/agent/mistral-usage.json`) and prices it with the same
-verified rate table:
+`/usage` answers "how much plan budget is left"; `/mistral-credits` answers
+"what did this OMP install send". The extension records every Mistral
+response's token usage in a local ledger
+(`~/.omp/agent/mistral-usage.json`) and prices it with the same verified rate
+table:
 
 ```text
 /mistral-credits        # per-model tokens (in/out/cached) + estimated price
@@ -194,9 +224,8 @@ verified rate table:
 ```
 
 For `mistral-api` the estimate approximates your pay-as-you-go spend. For the
-subscription the figure is the notional list-price equivalent of the plan
-quota consumed — the real quota percentage is only visible at
-`console.mistral.ai` under **Code > CLI > View organization usage**.
+subscription the figure is the notional list-price equivalent of what this
+install consumed; `/usage` shows the plan's actual budget percentage.
 
 ## Billing
 
@@ -216,7 +245,8 @@ plan, not against API credits:
 If your plan was purchased through a partner (Orange, Free Mobile, Google,
 Apple), pay-as-you-go cannot be enabled, so usage stops at quota exhaustion.
 Check your plan in the Mistral admin panel before relying on this for heavy
-workloads.
+workloads. `/usage` reads the same two buckets from Mistral's billing API, so
+the Vibe Code bar is the authoritative view of this provider's consumption.
 
 ## How it works
 
@@ -231,6 +261,10 @@ workloads.
 4. The key is stored in OMP's auth store and sent as
    `Authorization: Bearer` on requests to
    `https://api.mistral.ai/v1/chat/completions`.
+5. `/usage` sends the same key to
+   `GET https://api.mistral.ai/v1/billing/budget` and
+   `GET .../billing/subscription`, then normalizes both budgets into OMP's
+   usage report format (percentage, reset date, plan, PAYG flags).
 
 This flow mirrors the Mistral Vibe Code CLI's own browser sign-in, ported
 from [5omeOtherGuy/pi-mistral-subscription](https://github.com/5omeOtherGuy/pi-mistral-subscription)
@@ -245,6 +279,7 @@ API keys, and never sees your Mistral password.
 | Sign-in page opens but nothing happens | The sign-in process expired (10 min). Run `/login` again. |
 | `HTTP 401` on requests | Key revoked or plan lapsed. `/logout`, then `/login` again. |
 | `HTTP 429` | Rate limit. OMP retries automatically; for sustained heavy use, check your plan's limits. |
+| `/usage` shows no Mistral report | The key lacks `see_org_inference_usage`, the billing endpoint is unavailable, or no credential is stored. Check `omp usage --provider mistral-subscription`; `/mistral-credits` still reports local token usage. |
 | `model not found` for a model id | The plan gates model access. Fall back to `mistral-medium-2604`. |
 
 ## Contributing

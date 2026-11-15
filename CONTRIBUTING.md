@@ -30,9 +30,9 @@ one extension file, one provider, one sign-in flow. Keep it that way.
 ## What does not fit
 
 - Turning this into a general Mistral SDK, proxy, or gateway.
-- Adding usage/quota reporting. That requires a Mistral usage API this
-  extension does not target; if you want it, open an issue first with a
-  link to the documented endpoint.
+- Usage/quota reporting through undocumented console or browser-session
+  endpoints. Documented API endpoints (`/v1/billing/budget`,
+  `/v1/billing/subscription`) are in scope; cookie-scraping is not.
 - Support for other providers. One repo, one provider.
 
 ## Workflow
