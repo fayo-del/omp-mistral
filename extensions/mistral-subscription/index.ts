@@ -422,6 +422,9 @@ const DEFAULT_MAX_TOKENS = 32768;
  * ids (OCR, audio, embeddings, moderation, time series) are dropped.
  */
 async function fetchLiveModels(apiKey: string | undefined): Promise<ProviderModelConfig[]> {
+	// No credential yet (e.g. subscription before /login): keep the curated
+	// catalog and skip a guaranteed 401 that would surface as a startup warning.
+	if (!apiKey) return MODELS;
 	const message = "Failed to fetch the Mistral model list";
 	const response = await fetch(`${BASE_URL}/models`, {
 		headers: apiKey ? { Authorization: `Bearer ${apiKey}` } : {},
