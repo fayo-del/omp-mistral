@@ -245,6 +245,9 @@ const MISTRAL_THINKING = {
 const MISTRAL_COMPAT = {
 	supportsMultipleSystemMessages: true,
 	supportsPromptCacheKey: true,
+	// Mistral streams and replays reasoning as typed `thinking` content parts,
+	// not OpenAI/DeepSeek top-level reasoning fields.
+	mistralReasoningContentParts: true,
 } as unknown as ProviderModelConfig["compat"];
 
 // Mistral's public list prices, USD per million tokens (docs.mistral.ai
@@ -351,6 +354,38 @@ const MODELS: ProviderModelConfig[] = ([
 		contextWindow: 1048576,
 		maxTokens: 32768,
 	},
+	// Mistral Vibe's own wire IDs. Vibe's CLI sends these; the plan's Vibe
+	// quota maps them to Medium/Small list prices.
+	{
+		id: "mistral-vibe-cli-latest",
+		name: "Mistral Vibe CLI (subscription)",
+		reasoning: true,
+		thinking: MISTRAL_THINKING,
+		input: TEXT_AND_IMAGE_INPUT,
+		cost: { input: 1.5, output: 7.5, cacheRead: 0.15, cacheWrite: 0 },
+		contextWindow: 262144,
+		maxTokens: 32768,
+	},
+	{
+		id: "mistral-vibe-cli-with-tools",
+		name: "Mistral Vibe CLI with tools (subscription)",
+		reasoning: true,
+		thinking: MISTRAL_THINKING,
+		input: TEXT_AND_IMAGE_INPUT,
+		cost: { input: 1.5, output: 7.5, cacheRead: 0.15, cacheWrite: 0 },
+		contextWindow: 262144,
+		maxTokens: 32768,
+	},
+	{
+		id: "mistral-vibe-cli-fast",
+		name: "Mistral Vibe CLI Fast (subscription)",
+		reasoning: true,
+		thinking: MISTRAL_THINKING,
+		input: TEXT_AND_IMAGE_INPUT,
+		cost: { input: 0.15, output: 0.6, cacheRead: 0.015, cacheWrite: 0 },
+		contextWindow: 262144,
+		maxTokens: 32768,
+	},
 ] satisfies ProviderModelConfig[]).map((model) => ({
 	...model,
 	compat: MISTRAL_COMPAT,
@@ -361,6 +396,8 @@ const MODELS: ProviderModelConfig[] = ([
 // versioned ids (mistral-medium-2604, mistral-large-2610, deepseek-…). First
 // match wins.
 const LIVE_METADATA_RULES: Array<{ prefix: RegExp; metadata: Omit<ProviderModelConfig, "id"> }> = [
+	{ prefix: /^mistral-vibe-cli-fast/, metadata: MODELS.find((m) => m.id === "mistral-vibe-cli-fast")! },
+	{ prefix: /^mistral-vibe-cli/, metadata: MODELS.find((m) => m.id === "mistral-vibe-cli-latest")! },
 	{ prefix: /^mistral-medium-26/, metadata: MODELS[0] },
 	{ prefix: /^mistral-large-26|^mistral-large-latest/, metadata: MODELS.find((m) => m.id === "mistral-large-latest")! },
 	{ prefix: /^mistral-small/, metadata: MODELS.find((m) => m.id === "mistral-small-latest")! },
@@ -439,14 +476,19 @@ async function fetchLiveModels(apiKey: string | undefined): Promise<ProviderMode
 	for (const entry of data) {
 		const record = asRecord(entry, message);
 		const id = requiredString(record, "id", message);
-		if (seen.has(id) || NON_CHAT_ID.test(id)) continue;
+		if (seen.has(id) || NON_CHAT_ID.test(id) || record.deprecation) continue;
+		const capabilities = asOptionalRecord(record.capabilities);
+		if (capabilities?.completion_chat === false) continue;
 		seen.add(id);
 		const curated = MODELS.find((model) => model.id === id);
 		if (curated) {
 			live.push(curated);
 			continue;
 		}
-		const rule = LIVE_METADATA_RULES.find((candidate) => candidate.prefix.test(id));
+		const billing = typeof record.billing_model_name === "string" ? record.billing_model_name : undefined;
+		const rule =
+			LIVE_METADATA_RULES.find((candidate) => candidate.prefix.test(id)) ??
+			(billing ? LIVE_METADATA_RULES.find((candidate) => candidate.prefix.test(billing)) : undefined);
 		live.push(
 			rule
 				? { ...rule.metadata, id }
@@ -466,6 +508,34 @@ async function fetchLiveModels(apiKey: string | undefined): Promise<ProviderMode
 		if (!seen.has(model.id)) live.push(model);
 	}
 	return live;
+}
+
+/**
+ * Top-level fields Mistral's chat message schema accepts. Its API rejects any
+ * other property with HTTP 422 (`extra_forbidden`), unlike OpenAI-compatible
+ * endpoints that ignore unknown fields. OMP stores reasoning in OpenAI-style
+ * top-level fields for replay; Mistral wants typed `content` parts instead.
+ */
+const MISTRAL_MESSAGE_FIELDS: Record<string, readonly string[]> = {
+	assistant: ["role", "content", "tool_calls", "prefix"],
+	tool: ["role", "content", "tool_call_id", "name"],
+	user: ["role", "content"],
+	system: ["role", "content"],
+};
+
+function sanitizeMistralMessage(message: unknown): unknown {
+	if (typeof message !== "object" || message === null || Array.isArray(message)) return message;
+	const record = message as Record<string, unknown>;
+	const role = record.role === "developer" ? "system" : record.role;
+	const allowed = typeof role === "string" ? MISTRAL_MESSAGE_FIELDS[role] : undefined;
+	if (!allowed) return message;
+	const unchanged = role === record.role && Object.keys(record).every((key) => allowed.includes(key));
+	if (unchanged) return message;
+	const next: Record<string, unknown> = { role };
+	for (const key of allowed) {
+		if (key !== "role" && key in record) next[key] = record[key];
+	}
+	return next;
 }
 
 // Local usage ledger: `/usage` reads Mistral's live billing endpoints, while
@@ -751,6 +821,22 @@ export default function mistralSubscription(pi: ExtensionAPI) {
 			name: model.name.replace(" (subscription)", " (API)"),
 		})),
 		usage: mistralApiUsage,
+	});
+
+	// Mistral's chat schema rejects unknown top-level message fields with 422.
+	// Strip OpenAI/DeepSeek replay fields (`reasoning_content`, `thinking_blocks`)
+	// and convert `developer` to `system`; typed thinking parts stay in content.
+	pi.on("before_provider_request", (event, ctx) => {
+		if (!MISTRAL_PROVIDER_IDS.has(ctx.model?.provider ?? "")) return;
+		const payload = event.payload as { messages?: unknown } | null;
+		if (!payload || !Array.isArray(payload.messages)) return;
+		let changed = false;
+		const messages = payload.messages.map((message) => {
+			const sanitized = sanitizeMistralMessage(message);
+			if (sanitized !== message) changed = true;
+			return sanitized;
+		});
+		return changed ? { ...payload, messages } : undefined;
 	});
 
 	pi.registerCommand("mistral-subscription-status", {

@@ -11,7 +11,7 @@ Mistral-native catalog over a standard `MISTRAL_API_KEY`.
 
 [![OMP extension](https://img.shields.io/badge/OMP-extension-8A2BE2)](https://github.com/can1357/oh-my-pi)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
-[![Models: 10](https://img.shields.io/badge/models-10-blue)](#models)
+[![Models: 13](https://img.shields.io/badge/models-13-blue)](#models)
 
 </div>
 
@@ -96,6 +96,9 @@ key revocation on the Mistral console.
 | Model id | Name | Context | Reasoning | Images | $/M in, out |
 | --- | --- | --- | --- | --- | --- |
 | `mistral-medium-2604` | Mistral Medium 3.5 | 262k | yes | yes | 1.50, 7.50 |
+| `mistral-vibe-cli-latest` | Mistral Vibe CLI | 262k | yes | yes | 1.50, 7.50 |
+| `mistral-vibe-cli-with-tools` | Mistral Vibe CLI with tools | 262k | yes | yes | 1.50, 7.50 |
+| `mistral-vibe-cli-fast` | Mistral Vibe CLI Fast | 262k | yes | yes | 0.15, 0.60 |
 | `mistral-small-latest` | Mistral Small 4 | 256k | yes | yes | 0.15, 0.60 |
 | `mistral-large-latest` | Mistral Large 4 | 262k | no | yes | 0.70, 2.10 |
 | `devstral-medium-latest` | Devstral 2 | 262k | no | no | 0.40, 2.00 |
@@ -114,6 +117,9 @@ Notes:
 
 - Costs are Mistral's public list prices, reported as a **notional** spend.
   The subscription plan covers these calls, so no invoice matches the figure.
+- `mistral-vibe-cli-*` are the wire IDs Mistral Vibe's own CLI sends. They
+  map to Medium/Small list prices and the plan's Vibe Code quota; use them
+  when you want the same route as the official CLI.
 - `zai-glm-5-3` and `zai-glm-5-3-flash` are Z.ai's models served through
   Mistral's own API (`owned_by: mistralai`, billed as `zai-glm-*`); no
   thinking surface is declared for them because Mistral documents no
